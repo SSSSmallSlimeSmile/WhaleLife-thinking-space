@@ -321,7 +321,6 @@ async function runParallelSteps(
   const offset = () => Math.round(performance.now() - start);
   const previous = new Map<string, unknown>();
   const completed = new Map<string, StepResult>();
-  const pending = new Set<string>();
   const statuses = new Set<RunStatus>();
   const finish = (result: StepResult) => {
     running.delete(result.id);
@@ -336,7 +335,8 @@ async function runParallelSteps(
     const upstream = step.dependsOn.find(id => completed.get(id)?.status !== "ok");
     if (upstream !== undefined) {
       result.status = "skipped";
-      result.error = "上游 " + upstream + " 失败，这一步没跑";
+      // 上游可能是「结果未知」，说成失败会让人以为确定没干成。
+      result.error = "上游 " + upstream + (completed.get(upstream)?.status === "uncertain" ? " 结果未知，这一步没跑" : " 没有跑成，这一步没跑");
       return;
     }
     if (signal?.aborted) {
@@ -353,19 +353,17 @@ async function runParallelSteps(
     result.startedAt = offset();
     running.add(step.id);
     snapshot();
-    const work = call(result);
-    pending.add(step.id);
-    const release = () => { pending.delete(step.id); };
-    void work.then(release, release);
-    const raw = await withTimeout(work, timeout, step.tool);
+    const raw = await withTimeout(call(result), timeout, step.tool);
     const output = record(raw) && Object.hasOwn(raw, "receipt") ? raw.receipt
       : record(raw) && Object.hasOwn(raw, "result") ? raw.result : raw;
     const business = record(output) && output.status === "error" ? output.error : null;
     const failure = business ?? smellBusinessFailure(output);
     if (failure || (record(output) && output.status === "error")) {
-      result.status = "failed";
-      result.error = typeof failure === "string" ? failure
+      const message = typeof failure === "string" ? failure
         : (record(failure) ? [failure.code, failure.message].filter(Boolean).join("：") : "") || "工具返回了业务错误。";
+      // 并行这条路同样分不清「没等到」和「真失败」时，别把它记成确定失败。
+      result.status = UNSURE_RE.test(message) ? "uncertain" : "failed";
+      result.error = message;
       return;
     }
     result.output = output;
@@ -379,19 +377,13 @@ async function runParallelSteps(
           await runStep(step, result);
         } catch (error) {
           result.error = error instanceof Error ? error.message : String(error);
-          result.status = /超时|timeout|结果未知/i.test(result.error) ? "uncertain" : "failed";
+          result.status = UNSURE_RE.test(result.error) ? "uncertain" : "failed";
         }
         finish(result);
-        // 超时只结束等待。底层调用仍占用槽位，不能用这个 worker 再派一步。
-        if (pending.has(step.id)) return;
       }
     };
-    await Promise.all(Array.from({ length: Math.min(4 - pending.size, layer.length) }, worker));
-    for (const step of queue) {
-      const upstream = step.dependsOn.find(id => completed.get(id)?.status !== "ok");
-      finish({ id: step.id, tool: step.tool, plugin: step.plugin, status: "skipped", elapsedMs: 0, input: null, output: null,
-        error: upstream === undefined ? "并发槽仍被超时的工具调用占用，这一步没跑。" : "上游 " + upstream + " 失败，这一步没跑" });
-    }
+    // 并发上限按 worker 正在等待的调用计。超时后底层调用仍可能在途。
+    await Promise.all(Array.from({ length: Math.min(4, layer.length) }, worker));
   }
   const priority: RunStatus[] = ["uncertain", "failed", "empty", "skipped"];
   return priority.find(status => statuses.has(status)) ?? "ok";
@@ -2711,7 +2703,7 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
           const first = trace.steps[offset];
           if (first?.status !== "ok") break;
           const hasFeed = record(trace.feed) && Object.hasOwn(trace.feed, step.id);
-          if (step.foreach && first.id === step.id + "#1" && record(trace.feed) && !hasFeed) break;
+          if (step.foreach && first.id === step.id + "#1" && !hasFeed) break;
           const count = step.foreach && hasFeed && Array.isArray(trace.feed?.[step.id])
             ? (trace.feed[step.id] as unknown[]).length : 1;
           const rows = trace.steps.slice(offset, offset + count);
@@ -2725,8 +2717,12 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
           completed += 1;
         }
         const partial = skill.steps[completed];
-        if (trace.steps.slice(offset).some(row => row.status === "ok" &&
-          !(partial?.foreach && row.id.startsWith(partial.id + "#") && !Object.hasOwn(trace.feed ?? {}, partial.id))))
+        const successful = trace.steps.slice(offset).filter(row => row.status === "ok");
+        if (partial?.foreach && !Object.hasOwn(trace.feed ?? {}, partial.id) &&
+          successful.some(row => row.id.startsWith(partial.id + "#")))
+          return blockedW(skill.id, "第 " + (completed + 1) + " 步（" + partial.id +
+            "）是逐个展开的，只跑完了一部分，续跑会重放已成功的子项，请手动处理。");
+        if (successful.length)
           return blockedW(skill.id, "断点之后已有成功步骤，续跑会重放已完成的步骤");
       }
       const missing = missingParams(skill, rawGiven);
@@ -3004,7 +3000,7 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
           } catch (error) {
             const elapsedMs = Date.now() - started;
             const message = error instanceof Error ? error.message : String(error);
-            const status: RunStatus = /超时|timeout|结果未知/i.test(message) ? "uncertain" : "failed";
+            const status: RunStatus = UNSURE_RE.test(message) ? "uncertain" : "failed";
             steps.push({ id: tag, tool: step.tool, plugin: step.plugin, status, elapsedMs, input, output: null, error: message, ...(attempts.length ? { attempts } : {}) });
             lastStatus = status;
             stepBroke = true;
