@@ -12,9 +12,18 @@ data/param-defaults.json
 data/local-report.json
 data/backup/
 data/media/
+data/*.json
+data/*.bak*
+data/traces/
+
+# 本地留档与备份
+.artifacts/
 
 *.bak-*
 *.bak
+*.bak2-*
+*.bak_*
+index.ts.*
 *.log
 tmp/
 .tmp/
