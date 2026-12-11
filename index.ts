@@ -4180,6 +4180,10 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
         via: "self",
         ...(wish ? { wish } : {}),
       } as any, { permission: runPerm, origin: { plugin: "thinking-space", action: "canvas_resume" } } as any);
+      // 宿主拒掉续跑（比如设置里关了技能运行工具）时回 { ok:false, result:"原因" }，不抛错。
+      // 这里必须原样报失败：否则前端看到 ok + 空 runId，会当成「续跑成功但什么都没跑」。
+      const refused = callRefusal(raw);
+      if (refused) return sendJson(200, { ok: false, runId: "", status: "", error: refused });
       const result = raw && record(raw) && Object.hasOwn(raw, "result") ? (raw as any).result : raw;
       return sendJson(200, {
         ok: true,
