@@ -110,6 +110,16 @@ dialog:has(.inventory-source,.node-dialog-page){max-width:min(760px,92vw)}
 .node-run-state{margin:0 10px 8px;padding:3px 7px;font-size:12px;color:var(--muted)}
 .node-run-state[data-run-state="成功"]{color:var(--accent)}
 .node-run-state[data-run-tone="error"]{color:var(--danger-text)}
+/* ===== 运行中节点特效（Gemini 方案一：柔光呼吸外环 + 徽章脉冲点） ===== */
+:root{--run-accent:#0284c7;--run-ring:rgba(2,132,199,.55);--run-halo:rgba(56,189,248,.26);--run-halo-outer:rgba(99,102,241,.16);--run-badge-bg:rgba(2,132,199,.10);--run-badge-text:#0369a1;--run-tint:rgba(2,132,199,.04)}
+:root[data-theme="dark"]{--run-accent:#38bdf8;--run-ring:rgba(56,189,248,.60);--run-halo:rgba(56,189,248,.30);--run-halo-outer:rgba(129,140,248,.16);--run-badge-bg:rgba(56,189,248,.14);--run-badge-text:#7dd3fc;--run-tint:rgba(56,189,248,.06)}
+.board .node.is-running{border-color:var(--run-ring)!important;background-image:linear-gradient(180deg,var(--run-tint),transparent 62%)}
+.board .node.is-running::before{content:"";position:absolute;inset:-1px;border-radius:inherit;pointer-events:none;box-shadow:0 0 0 2px var(--run-halo),0 0 18px 2px var(--run-halo-outer);will-change:opacity;animation:node-halo-breathe 3.2s ease-in-out infinite}
+@keyframes node-halo-breathe{0%,100%{opacity:.35}50%{opacity:.9}}
+.node.is-running .node-run-state{display:inline-flex;align-items:center;gap:6px;background:var(--run-badge-bg);color:var(--run-badge-text);border-radius:999px;padding:3px 9px}
+.node.is-running .node-run-state::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--run-accent);animation:run-dot-ping 2.2s cubic-bezier(0,0,.2,1) infinite}
+@keyframes run-dot-ping{0%{transform:scale(1);opacity:.85}75%,100%{transform:scale(2.2);opacity:0}}
+@media (prefers-reduced-motion:reduce){.board .node.is-running::before,.node.is-running .node-run-state::before{animation:none}}
 :root{--danger-text:#a32f3d}
 :root[data-theme="dark"]{--danger-text:#ff9ca7}
 .workflow-picker-controls{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
@@ -4677,6 +4687,7 @@ function travelCanvasHistory(flow,redo){
 function renderCanvasRunStates(view){
   const rows=new Map((view.results||[]).map(row=>[row.nodeId,row]));
   for(const stale of main.querySelectorAll('.node-run-state'))stale.remove();
+  for(const stale of main.querySelectorAll('.board .node.is-running'))stale.classList.remove('is-running');
   for(const node of main.querySelectorAll('.board .node')){
     const row=rows.get(node.dataset.node);
     if(!row?.state&&!view.running)continue;
@@ -4689,6 +4700,7 @@ function renderCanvasRunStates(view){
     badge.textContent=state;
     badge.disabled=!row;
     node.append(badge);
+    node.classList.toggle('is-running', !!row && RUN_GO_STATE.has(String(row.state)));
     for(const invalidField of new Set((view.results||[]).filter(result=>result.nodeId===node.dataset.node).map(result=>result.invalidField).filter(Boolean))){
       const port=[...node.querySelectorAll('.port.in')].find(port=>port.dataset.field===invalidField);
       port?.classList.add('invalid-input');
@@ -4766,12 +4778,12 @@ function draw(){
       const geom=geoms.get(edge)||wireGeom(board,bounds,edge);
       if(!geom)continue;
       for(let k=0;k<3;k++){
-        const t=((now/1600)+k/3)%1;
+        const t=((now/2800)+k/3)%1;
         const point=bezPoint(geom,t);
         const fade=Math.sin(Math.PI*t);
-        ctx.globalAlpha=0.2+0.8*fade;
+        ctx.globalAlpha=0.25+0.75*fade;
         ctx.fillStyle=accent;
-        ctx.beginPath();ctx.arc(point[0],point[1],2.2+1.6*fade,0,Math.PI*2);ctx.fill();
+        ctx.beginPath();ctx.arc(point[0],point[1],2.8+2.2*fade,0,Math.PI*2);ctx.fill();
       }
     }
     ctx.restore();
