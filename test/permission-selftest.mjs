@@ -14,7 +14,7 @@ import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { apply, sessionPermission } from "../index.ts";
+import { apply, explainPermissionDenial, sessionPermission } from "../index.ts";
 
 const here = fileURLToPath(new URL("..", import.meta.url));
 
@@ -63,7 +63,7 @@ const catalog = [
   { name: "probe_tool", description: "无副作用假工具", plugin: "test", danger: "ask", displayName: "", inputSchema: null, outputSchema: null },
 ];
 const calls = [];
-const deny = { value: false };
+const denial = { mode: "ok" };
 const tools = new Map();
 const ctx = {
   config: {
@@ -78,7 +78,8 @@ const ctx = {
     catalog: async () => catalog,
     call: async (name, args, session) => {
       calls.push({ name, args, permission: session?.permission, hasKey: !!session && Object.hasOwn(session, "permission") });
-      if (deny.value) throw new Error("需要审批；M0 暂不支持审批，请修改权限后重启");
+      if (denial.mode === "throw") throw new Error("需要审批；M0 暂不支持审批，请修改权限后重启");
+      if (denial.mode === "receipt") return { ok: false, result: "需要审批；M0 暂不支持审批，请修改权限后重启" };
       return { ok: true, result: { ok: true, value: "探针结果" } };
     },
   },
@@ -156,7 +157,7 @@ const runOnce = async (session, extra = {}, id = "perm-probe") => {
 
 /* 宿主拒绝时，错误里要说明是权限，不能让人以为工具坏了 */
 {
-  deny.value = true;
+  denial.mode = "throw";
   const dispatch = tools.get("event_dispatch");
   try {
     calls.length = 0;
@@ -166,8 +167,36 @@ const runOnce = async (session, extra = {}, id = "perm-probe") => {
     assert.match(out.error, /插件不替你抬档/, "要说明插件没提权");
     console.log("PASS 宿主拒绝时点明是权限，不是工具坏了");
   } finally {
-    deny.value = false;
+    denial.mode = "ok";
   }
+}
+
+/* 宿主用失败回执拒绝（不抛错）：这是真正会发生的那条路，不能被当成功摘要 */
+for (const executor of ["marvis", "codex"]) {
+  denial.mode = "receipt";
+  try {
+    calls.length = 0;
+    const dispatch = tools.get("event_dispatch");
+    const out = await dispatch.run({ executor, task: "只回一个字", timeout: 3 }, { id: "web_probe", permission: "ask" });
+    assert.equal(out.ok, false, executor + "：失败回执不能被当成成功");
+    assert.match(out.error, /权限档位是 ask/, executor + "：要指出档位");
+    assert.match(out.error, /插件不替你抬档/, executor + "：要说明插件没提权");
+    assert.doesNotMatch(out.summary || "", /需要审批/, executor + "：拒绝文字不该出现在成功摘要里");
+  } finally {
+    denial.mode = "ok";
+  }
+}
+console.log("PASS 宿主失败回执 → marvis/codex 都报失败并说明是权限");
+
+/* 正常文案不该被误判成权限拒绝 */
+{
+  const said = explainPermissionDenial("部署配置错误：该流程不需要审批", "x", "ask");
+  assert.equal(said, "部署配置错误：该流程不需要审批");
+  const closed = explainPermissionDenial("连接失败：远端报告工具已关闭", "x", "ask");
+  assert.equal(closed, "连接失败：远端报告工具已关闭");
+  const real = explainPermissionDenial("需要审批；M0 暂不支持审批，请修改权限后重启", "x", "ask");
+  assert.match(real, /插件不替你抬档/);
+  console.log("PASS 正则不误伤正常文案，真拒绝才改写");
 }
 
 /* 清掉这次跑留下的落盘记录 */

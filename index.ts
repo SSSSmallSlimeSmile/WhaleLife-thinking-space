@@ -67,7 +67,9 @@ const executorTool = (executor: string) =>
 /** 宿主判 ask/off 时是直接抛错（"需要审批；M0 暂不支持审批，请修改权限后重启"）。
  *  原文照报会让人以为工具坏了。这里补一句：是权限不够，插件不会替你抬档。 */
 export const explainPermissionDenial = (message: string, tool: string, permission?: string) =>
-  /需要审批|工具已关闭|M0 暂不支持审批/.test(message)
+  // 宿主原文是「需要审批；M0 暂不支持审批，请修改权限后重启」；收紧要锚点，
+  // 免得「该流程不需要审批」「远端报告工具已关闭」这种正常文案被归因成权限不足。
+  /(^|[；;])\s*需要审批[：:；;].*(M0|权限)|^工具已关闭$/.test(message)
     ? message + "（这是宿主拒绝了 " + tool + "：当前会话的权限档位是 " + (permission ?? "没给") + "。插件不替你抬档，到宿主里给足权限，或换一个允许的会话再来。）"
     : message;
 
@@ -2370,7 +2372,14 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       const out = (ok: boolean, summary: string, error: string | null, artifacts: any[] = []) =>
         // 失败时补 status:"error"：技能执行器按 output.status 认业务失败，否则这一步会被当成功、
         // 下游只报「上游没有产出数据」，真正的原因就被埋掉了。
-        ({ ok, summary, artifacts, error, ms: Date.now() - started, ...(ok ? {} : { status: "error" as const }) });
+        ({ ok, summary, artifacts, error, ms: Date.now() - started, ...(ok ? {} : { status: "error" as const }) });      // 宿主对权限拒绝不是抛错：它在 core/tools.ts 里自己接住，返回 { ok:false, result:"需要审批；…" }。
+      // 不认这个回执，拒绝就会被当执行者的正常回答，包装成一句「成功摘要」。
+      const rejectionOf = (value: any): string => {
+        if (!value || typeof value !== "object" || (value as any).ok !== false) return "";
+        const inner = (value as any).result ?? (value as any).error ?? "";
+        return typeof inner === "string" ? inner : JSON.stringify(inner ?? "").slice(0, 300);
+      };
+
       if (!task) return out(false, "", "task 是空的，没东西可派。");
       const prompt = expect ? task + "\n\n完成标准：" + expect : task;
       const routes: Record<string, { tool: string; label: string; args: Record<string, unknown> }> = {
@@ -2394,6 +2403,8 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
           const want = typeof args?.sandbox === "string" ? args.sandbox : "";
           const box = want === "read-only" ? "read-only" : "workspace-write";
           const hit: any = await ctx.tools.call("codex_run", { prompt: task, sandbox: box } as any, callSession as any);
+          const codexReject = rejectionOf(hit);
+          if (codexReject) return out(false, "", explainPermissionDenial(codexReject, "codex_run", forward));
           // ctx.tools.call 回来的常是「一层回执再包一层 JSON 字符串」，剥到看见 run_id 为止。
           const peel = (v: any): any => {
             if (typeof v !== "string") return null;
@@ -2446,6 +2457,8 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
           // 作者在 #59 里明确说：调用方字段不能证明用户批准了本次操作。
           ctx.tools.call(route.tool, route.args as any, callSession as any),
           seconds + 15, route.tool);
+        const routeReject = rejectionOf(raw);
+        if (routeReject) return out(false, "", explainPermissionDenial(routeReject, route.tool, forward));
         let text = typeof raw === "string"
           ? raw
           : raw && typeof raw === "object"
