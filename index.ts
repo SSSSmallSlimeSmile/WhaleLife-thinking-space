@@ -3312,6 +3312,16 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       res.end();
     }
   });
+  // tools.call 被宿主拒掉时不抛错，回 { ok:false, result:"需要审批；…" }。
+  // 各条 web 入口都靠这句把原因原样带出去，别再显示成「没有拿到回执」。
+  const callRefusal = (raw: any): string => {
+    if (!raw || !record(raw) || raw.ok !== false) return "";
+    const inner = (raw as any).result;
+    if (typeof inner === "string" && inner.trim()) return inner.trim();
+    if (record(inner) && typeof (inner as any).error === "string" && (inner as any).error.trim()) return String((inner as any).error).trim();
+    return "";
+  };
+
   ctx.web.api("/plugins/thinking-space/run", async (req: any, res: any) => {
     const back = pagePath + "space";
     try {
@@ -3324,7 +3334,10 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       }, { permission: "ask", origin: { plugin: "thinking-space", action: "web_run" } } as any);
       const result = raw && record(raw) && Object.hasOwn(raw, "result") ? raw.result : raw;
       const runId = result && record(result) && typeof (result as any).runId === "string" ? (result as any).runId : "";
-      res.writeHead(303, { Location: back + (runId ? "?ran=" + encodeURIComponent(runId) : "?ran_err=" + encodeURIComponent("没有拿到回执。")) });
+      // 宿主拒掉时返回的是 { ok:false, result:"原因" }，不抛错。别把它吞成「没有拿到回执」。
+      const why = callRefusal(raw);
+      const tail = runId ? "?ran=" + encodeURIComponent(runId) : "?ran_err=" + encodeURIComponent(why || "没有拿到回执。");
+      res.writeHead(303, { Location: back + tail });
       res.end();
     } catch (error) {
       const message = error instanceof Error ? error.message : "运行失败。";
@@ -4079,6 +4092,9 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       } as any, { permission: "ask", origin: { plugin: "thinking-space", action: "canvas_rerun" } } as any);
       const result = raw && record(raw) && Object.hasOwn(raw, "result") ? (raw as any).result : raw;
       const runId = result && record(result) && typeof result.runId === "string" ? result.runId : "";
+      // 同 /run：被宿主播下时把原文带出去，不回一个空 runId 装成功。
+      const why = callRefusal(raw);
+      if (!runId && why) return sendJson(200, { ok: false, error: why, runId: "" });
       if (runId && originFlow && originGroup) {
         const hit = traces.get(runId);
         if (hit) {
