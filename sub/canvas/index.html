@@ -1437,8 +1437,10 @@ function flowToSkillSpec(flow){
   const stepIds=new Set(steps.map(node=>node.id));
   const edges=(Array.isArray(flow.edges)?flow.edges:[]).filter(edge=>Array.isArray(edge)&&stepIds.has(edge[0])&&stepIds.has(edge[1]));
   const feedEdges=(Array.isArray(flow.edges)?flow.edges:[]).filter(edge=>Array.isArray(edge)&&edge.length>=3&&!stepIds.has(edge[0])&&publishNonToolIds.has(toolOf(byId.get(edge[0]))?.id));
+  const orderEdges=edges.filter(edge=>!edge[2]||edge[2]==='after');
+  const seqEdges=orderEdges.length?orderEdges:edges;
   const incoming=new Map(),outgoing=new Map();
-  for(const [from,to] of edges){
+  for(const [from,to] of seqEdges){
     if(!(incoming.get(to)||[]).includes(from))incoming.set(to,[...(incoming.get(to)||[]),from]);
     if(!(outgoing.get(from)||[]).includes(to))outgoing.set(from,[...(outgoing.get(from)||[]),to]);
   }
@@ -1467,16 +1469,16 @@ function flowToSkillSpec(flow){
           if(solo&&!byId.has(root)){
             const name=publishParamName(root,used);
             if(!params.some(item=>item.name===name))params.push({name,type:'string',required:true,label:root.slice(0,20)});
-            values[key]='${'+name+'}';
-          }
-          continue;
-        }
+            values[key]='${'+name+'}'; continue; }
+          if(!solo) continue; }
       }
       if(value===undefined||value===null||value==='')continue;
       values[key]=value;
     }
     for(const [from,to,field] of edges.concat(feedEdges)){
       if(to!==id||!field||field==='after')continue;
+        const priorText=typeof values[field]==='string'?values[field]:'';
+        if(priorText&&(priorText.includes('${'+from+'.')||priorText.includes('${'+from+'[')||priorText.includes('${'+from+'}')))continue;
       const source=byId.get(from),sourceTool=toolOf(source);
       if(publishNonToolIds.has(sourceTool?.id)){
         const name=publishParamName(field,used);
@@ -5941,6 +5943,7 @@ async function wishAgent(text,kind,onChunk){
   passwordInput.value='';passwordRow.hidden=true;
   const chatLink=await chatLinkConfig();
   if(chatLink.mode==='session'&&chatLink.sessionId)session={id:chatLink.sessionId};
+  if(chatLink.mode==='none')session={id:'canvas_none_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,8)};
   if(typeof session.id!=='string'||!session.id)throw Error('WhaleLife 没有返回当前会话。');
   void refreshRobotIdentity();
   return new Promise((resolve,reject)=>{
@@ -5970,7 +5973,7 @@ async function wishAgent(text,kind,onChunk){
     probeTimer=setInterval(()=>{void probe();},IDLE_PROBE_MS);
     totalTimer=setTimeout(()=>finish(new Error('等了 30 分钟还没结束，先断开。宿主那边的任务可能还在跑，画布可以稍后重试。')),TOTAL_LIMIT_MS);
     socket.onopen=()=>socket.send(JSON.stringify({session:session.id,
-      ...(chatLink.mode==='session'?{}:{expectedSession:session.id}),
+      ...(chatLink.mode==='session'||chatLink.mode==='none'?{}:{expectedSession:session.id}),
       ...(chatLink.mode==='none'?{transient:true}:{}),
       text:wishInstruction(text,kind)}));
     socket.onmessage=event=>{

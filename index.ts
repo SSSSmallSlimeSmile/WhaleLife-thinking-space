@@ -81,7 +81,7 @@ type Scope = { item?: unknown; index?: number };
 type Skill = { schemaVersion: 1; id: string; name: string; description: string; kind: "single" | "composite"; params: Parameter[]; steps: Step[]; danger: Danger; revision?: number; useWhen?: string; notFor?: string; outputs?: string };
 type Store = { schemaVersion: 1; skills: Skill[] };
 type ChatLinkMode = "current" | "session" | "none";
-type Settings = { observeHands: boolean; allowRiskyChains: boolean; allowSave: boolean; allowUse: boolean; maxSteps: number; autoOrganize: boolean; spaceUrl: string; stepTimeoutSeconds: number; organizeThreshold: number; organizeWindowMinutes: number; autoSaveOrganized: boolean; learnOnRequest: boolean; triggerPhrase: string; chatLinkMode: ChatLinkMode; chatLinkSession: string };
+type Settings = { observeHands: boolean; allowRiskyChains: boolean; allowSave: boolean; allowUse: boolean; maxSteps: number; autoOrganize: boolean; spaceUrl: string; stepTimeoutSeconds: number; organizeThreshold: number; organizeWindowMinutes: number; autoSaveOrganized: boolean; learnOnRequest: boolean; triggerPhrase: string; chatLinkMode: ChatLinkMode; chatLinkSession: string; runPermission: "ask" | "full" };
 
 function withTimeout<T>(work: Promise<T>, seconds: number, tool: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -728,9 +728,19 @@ function textLeaves(value: unknown, depth = 0, out: string[] = []): string[] {
 }
 
 function smellBusinessFailure(output: unknown): string | null {
+  // 显式的失败回执（事件节点约定 ok:false）才是最硬的信号。
+  if (record(output) && (output as JsonObject).ok === false) {
+    const first = textLeaves(output)[0];
+    return "工具返回：" + (first ? first.slice(0, 160) : "返回 ok:false，但没写原因");
+  }
   for (const text of textLeaves(output)) {
     if (FAIL_STRONG.test(text)) return "工具返回：" + text.slice(0, 160);
-    if (text.length <= 60 && FAIL_WEAK.test(text)) return "工具返回：" + text.slice(0, 160);
+  }
+  // 通用错误词只在「整段输出本来就是一句话」时才算数：
+  // 结构化数据里的标题、正文常带「拒绝」「错误」这类字（比如视频标题「【拒绝废话】…」），不能当失败。
+  if (typeof output === "string") {
+    const only = output.trim();
+    if (only.length <= 60 && FAIL_WEAK.test(only)) return "工具返回：" + only.slice(0, 160);
   }
   return null;
 }
@@ -1182,6 +1192,13 @@ function renderSettings(settings: Settings, stats: { total: number; single: numb
 
     <label class="space-check" style="margin-top:18px"><input type="checkbox" name="allowRiskyChains"${settings.allowRiskyChains ? " checked" : ""}><span>允许整理含确认步骤的链</span></label>
     <p class="space-muted">默认关。开着时，包含写入、执行、发送或发声这类需要确认的工具链也会被整理成技能存下来——但运行到那一步仍然会停下来征求同意，不会自己动手。关着时这类链只在报告里列出来，不进技能库。</p>
+
+    <p style="margin-top:18px"><label>画布 / 网页按钮实跑时，每步用哪一档权限
+      <select name="runPermission">
+        <option value="ask"${settings.runPermission === "ask" ? " selected" : ""}>ask（缺省）</option>
+        <option value="full"${settings.runPermission === "full" ? " selected" : ""}>full（信任画布按钮）</option>
+      </select></label></p>
+    <p class="space-muted">宿主传给插件的会话里不带权限档位，所以这一档只能由你在这里给。选 ask 时，M0 没有审批流，实跑会在第一个需要确认的工具处失败并报「需要审批」；选 full 表示你认可「在画布上亲手点实跑」等同于本会话同意，插件照这一档放行，不额外抬。改完不用重启，下一次实跑就生效。</p>
 
     <label class="space-check" style="margin-top:18px"><input type="checkbox" name="observeHands"${settings.observeHands ? " checked" : ""}><span>观测文件类工具的返回值形状</span></label>
     <p class="space-muted">默认关。开着时 hands_list / hands_read / hands_write / hands_run 的调用也会被记录——只记键名和类型（如 <code>{ok:b,result:s}</code>），不记路径、不记正文。用来给「自动分配端口」攒数据。</p>
@@ -1693,6 +1710,7 @@ const catalogByName = async () => {
         ? data.triggerPhrase.trim().slice(0, 80) : defaultTriggerPhrase,
       chatLinkMode: data?.chatLinkMode === "session" || data?.chatLinkMode === "none" ? data.chatLinkMode : "current",
       chatLinkSession: typeof data?.chatLinkSession === "string" ? data.chatLinkSession.trim().slice(0, 80) : "",
+      runPermission: data?.runPermission === "full" ? "full" : "ask",
 };
   }
   const callsFile = "calls.json";
@@ -2282,6 +2300,21 @@ const catalogByName = async () => {
   }
   return [...out];
 }
+
+/** 画布/网页按钮触发的实跑用哪一档：取设置里用户显式配的那一档，插件不自己抬。
+ *  默认 ask（M0 无审批流，会失败并提示去设置里授权）；配成 full 才放行——授权来自用户配置，不是插件替用户点。 */
+const userRunPermission = async (): Promise<PermissionName> => {
+  const current: any = await readSettings().catch(() => null);
+  return current?.runPermission === "full" ? "full" : "ask";
+};
+
+/** 宿主传给插件的 session 不带 permission（实测：event_dispatch 被判 ask、bili_search 只因是 safe 才过）。
+ *  所以由 HTTP 入口在调 space_run 之前把这一档放进槽里，space_run 取一次就清空，再往下发给各步。 */
+let pendingRunPermission: PermissionName | null = null;
+/** 正在跑的这一轮用哪一档。session.permission 到不了下游（实测 event_dispatch 被判 ask），
+ *  所以同进程内记一份，事件节点派活时用它。 */
+let activeRunPermission: PermissionName | null = null;
+
 function rankByGoal(items: any[], goal: string) {
   const terms = goalTerms(goal);
   const scored = items.map(item => {
@@ -2363,7 +2396,7 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       const executor = String(args?.executor ?? "").trim();
       // 派给外部执行者时不再自己传 permission:"full"。那个 full 等于插件替用户放行，
       // 正是 #59 里作者点出的模式。这里只把当前会话的档位原样转发，档位不够由宿主判定。
-      const forward = sessionPermission(session);
+      const forward = (sessionPermission(session) ?? activeRunPermission ?? undefined) as PermissionName | undefined;
       const callSession = forward ? { permission: forward } : {};
       const task = String(args?.task ?? "").trim();
       const expect = typeof args?.expect === "string" ? args.expect.trim() : "";
@@ -2801,7 +2834,9 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       // confirmSideEffects 只表示「这条链含副作用，我知道，让它跑」，不是提权凭据。
       // 之前这里在它为 true 时给下游传 permission:"full"，等于插件替用户放行——
       // 那正是 #59 里作者点出的那条。现在只沿用会话自己的档位，档位不够由宿主自己判。
-      const callerPermission = sessionPermission(session);
+      const callerPermission = (pendingRunPermission ?? sessionPermission(session)) as PermissionName | undefined;
+      pendingRunPermission = null;
+      activeRunPermission = callerPermission ?? null;
       const stepTimeout = (await readSettings()).stepTimeoutSeconds;
       let lastStatus: RunStatus = "ok";
       // 无下游那一步「结果未知」之后还会继续跑独立步骤，会把 lastStatus 改成 ok。
@@ -3329,9 +3364,11 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       const id = (form.get("id") ?? "").trim();
       const given: Record<string, unknown> = {};
       for (const [key, value] of form) if (key.startsWith("p:")) given[key.slice(2)] = value;
+      const runPerm = await userRunPermission();
+      pendingRunPermission = runPerm;
       const raw: any = await ctx.tools.call("space_run", {
         id, params: given, confirmSideEffects: form.get("confirmSideEffects") === "on",
-      }, { permission: "ask", origin: { plugin: "thinking-space", action: "web_run" } } as any);
+      }, { permission: runPerm, origin: { plugin: "thinking-space", action: "web_run" } } as any);
       const result = raw && record(raw) && Object.hasOwn(raw, "result") ? raw.result : raw;
       const runId = result && record(result) && typeof (result as any).runId === "string" ? (result as any).runId : "";
       // 宿主拒掉时返回的是 { ok:false, result:"原因" }，不抛错。别把它吞成「没有拿到回执」。
@@ -3383,6 +3420,7 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
         autoSaveOrganized: form.get("autoSaveOrganized") === "on",
         observeHands: form.get("observeHands") === "on",
         allowRiskyChains: form.get("allowRiskyChains") === "on",
+        runPermission: form.get("runPermission") === "full" ? "full" : "ask",
         learnOnRequest: form.get("learnOnRequest") === "on",
         triggerPhrase: (() => { const v = String(form.get("triggerPhrase") ?? "").trim(); return v ? v.slice(0, 80) : defaultTriggerPhrase; })(),
         chatLinkMode: (() => { const v = String(form.get("chatLinkMode") ?? ""); return v === "session" || v === "none" ? v : "current"; })(),
@@ -4083,13 +4121,15 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       if (!skillId) return sendJson(400, { ok: false, error: "缺 skill。" });
       const store = await readStore();
       if (!store.skills.some(item => item.id === skillId)) return sendJson(404, { ok: false, error: "技能库里没有 " + skillId });
+      const runPerm = await userRunPermission();
+      pendingRunPermission = runPerm;
       const raw: any = await ctx.tools.call("space_run", {
         id: skillId,
         params,
         ...(wish ? { wish } : {}),
         confirmSideEffects: true,
         via: "self",
-      } as any, { permission: "ask", origin: { plugin: "thinking-space", action: "canvas_rerun" } } as any);
+      } as any, { permission: runPerm, origin: { plugin: "thinking-space", action: "canvas_rerun" } } as any);
       const result = raw && record(raw) && Object.hasOwn(raw, "result") ? (raw as any).result : raw;
       const runId = result && record(result) && typeof result.runId === "string" ? result.runId : "";
       // 同 /run：被宿主播下时把原文带出去，不回一个空 runId 装成功。
@@ -4130,6 +4170,8 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       const params = record(trace.given) ? trace.given : {};
       // trace.wish 是当初的原话字符串（不是 {text} 那种包装）。
       const wish = typeof trace.wish === "string" ? trace.wish : "";
+      const runPerm = await userRunPermission();
+      pendingRunPermission = runPerm;
       const raw: any = await ctx.tools.call("space_run", {
         id: trace.skill,
         params,
@@ -4137,7 +4179,7 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
         confirmSideEffects: true,
         via: "self",
         ...(wish ? { wish } : {}),
-      } as any, { permission: "ask", origin: { plugin: "thinking-space", action: "canvas_resume" } } as any);
+      } as any, { permission: runPerm, origin: { plugin: "thinking-space", action: "canvas_resume" } } as any);
       const result = raw && record(raw) && Object.hasOwn(raw, "result") ? (raw as any).result : raw;
       return sendJson(200, {
         ok: true,
