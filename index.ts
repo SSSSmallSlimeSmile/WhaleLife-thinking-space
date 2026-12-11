@@ -48,6 +48,29 @@ const referencePattern = /^([\p{L}\p{N}_-]+)(?:((?:\.[\p{L}_][\p{L}\p{N}_-]*|\[\
 const LLM_TOOL = "llm";
 const types = ["string", "integer", "number", "boolean", "object", "array"] as const;
 const dangers = ["safe", "ask", "full"] as const;
+
+/** 会话自己带的权限档位（宿主 Permission：off/ask/full）。
+ *  认不出就当「没给」，由宿主按默认判定——插件不在这里抬档，
+ *  抬档只能由宿主或用户本次操作授权（#59）。 */
+export type PermissionName = "off" | "ask" | "full";
+export const sessionPermission = (session: unknown): PermissionName | undefined => {
+  const value = (session as { permission?: unknown } | null | undefined)?.permission;
+  return value === "off" || value === "ask" || value === "full" ? value : undefined;
+};
+
+/** 执行者 → 它真正去调的那个工具名。用来把宿主的拒绝说成人话。 */
+const executorTool = (executor: string) =>
+  executor === "codex" ? "codex_run"
+    : executor === "marvis" ? "marvis_run"
+      : executor === "antigravity" ? "antigravity_run" : executor;
+
+/** 宿主判 ask/off 时是直接抛错（"需要审批；M0 暂不支持审批，请修改权限后重启"）。
+ *  原文照报会让人以为工具坏了。这里补一句：是权限不够，插件不会替你抬档。 */
+export const explainPermissionDenial = (message: string, tool: string, permission?: string) =>
+  /需要审批|工具已关闭|M0 暂不支持审批/.test(message)
+    ? message + "（这是宿主拒绝了 " + tool + "：当前会话的权限档位是 " + (permission ?? "没给") + "。插件不替你抬档，到宿主里给足权限，或换一个允许的会话再来。）"
+    : message;
+
 type Danger = typeof dangers[number];
 type JsonObject = Record<string, unknown>;
 type Parameter = { name: string; type: typeof types[number]; required: boolean; aliases?: string[]; label?: string };
@@ -2333,9 +2356,13 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
         timeout: { type: "number", description: "可选。最多等多少秒，默认 180" },
         sandbox: { type: "string", enum: ["read-only", "workspace-write"], description: "可选。只对 codex 生效，默认 workspace-write" },
       }, required: ["executor", "task"] },
-    async run(args) {
+    async run(args, session) {
       const started = Date.now();
       const executor = String(args?.executor ?? "").trim();
+      // 派给外部执行者时不再自己传 permission:"full"。那个 full 等于插件替用户放行，
+      // 正是 #59 里作者点出的模式。这里只把当前会话的档位原样转发，档位不够由宿主判定。
+      const forward = sessionPermission(session);
+      const callSession = forward ? { permission: forward } : {};
       const task = String(args?.task ?? "").trim();
       const expect = typeof args?.expect === "string" ? args.expect.trim() : "";
       const wanted = Number(args?.timeout);
@@ -2366,7 +2393,7 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
         if (executor === "codex") {
           const want = typeof args?.sandbox === "string" ? args.sandbox : "";
           const box = want === "read-only" ? "read-only" : "workspace-write";
-          const hit: any = await ctx.tools.call("codex_run", { prompt: task, sandbox: box } as any, { permission: "full" } as any);
+          const hit: any = await ctx.tools.call("codex_run", { prompt: task, sandbox: box } as any, callSession as any);
           // ctx.tools.call 回来的常是「一层回执再包一层 JSON 字符串」，剥到看见 run_id 为止。
           const peel = (v: any): any => {
             if (typeof v !== "string") return null;
@@ -2415,9 +2442,9 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
           return out(false, "", "没等到：前辈还在跑（run_id=" + runId + "），等了 " + seconds + " 秒还没回来。稍后用 codex_tail 取。");
         }
         const raw: any = await withTimeout(
-          // 外层这个节点本身是 ask，用户已经确认过一次；这里把那次确认转发给被派的工具，
-          // 否则会二次征询，而技能链跑在非交互上下文里，审批请求直接变成失败。
-          ctx.tools.call(route.tool, route.args as any, { permission: "full" } as any),
+          // 转发会话自己的档位，不在这里抬档。原来是传 "full" 吃外层那次确认——
+          // 作者在 #59 里明确说：调用方字段不能证明用户批准了本次操作。
+          ctx.tools.call(route.tool, route.args as any, callSession as any),
           seconds + 15, route.tool);
         let text = typeof raw === "string"
           ? raw
@@ -2442,7 +2469,8 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
         return out(true, clipped, null, [{ kind: "text", text: clipped }]);
       } catch (error) {
         // 同上：一律包成结构化回执，绝不往外抛。
-        return out(false, "", error instanceof Error ? error.message : String(error));
+        const message = error instanceof Error ? error.message : String(error);
+        return out(false, "", explainPermissionDenial(message, executorTool(executor), forward));
       } finally {
         if (taskId) {
           try {
@@ -2757,7 +2785,10 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       // 用户已经为这条链的副作用点过一次确认（confirmSideEffects:true），这一步就算数。
       // 否则每一步还要各自征询，而页面点「继续」、自唤醒这类非交互上下文没有审批流，
       // 事件节点（ask 档）会一律栽在「需要审批」上。
-      const callerPermission = args?.confirmSideEffects === true ? "full" : String((session as any)?.permission ?? "ask");
+      // confirmSideEffects 只表示「这条链含副作用，我知道，让它跑」，不是提权凭据。
+      // 之前这里在它为 true 时给下游传 permission:"full"，等于插件替用户放行——
+      // 那正是 #59 里作者点出的那条。现在只沿用会话自己的档位，档位不够由宿主自己判。
+      const callerPermission = sessionPermission(session);
       const stepTimeout = (await readSettings()).stepTimeoutSeconds;
       let lastStatus: RunStatus = "ok";
       // 无下游那一步「结果未知」之后还会继续跑独立步骤，会把 lastStatus 改成 ok。
@@ -2811,7 +2842,7 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       if (layers && parallel) {
         lastStatus = await runParallelSteps(layers, givenIds, parallel.running, liveSnapshot, track, step =>
           ctx.tools.call(step.tool, step.input, {
-            id: runId, permission: callerPermission, origin: { plugin: "thinking-space", action: step.id },
+            id: runId, ...(callerPermission ? { permission: callerPermission } : {}), origin: { plugin: "thinking-space", action: step.id },
           } as any), stepTimeout, session.signal);
       } else
       for (const step of pendingSteps) {
@@ -2922,7 +2953,7 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
                   break;
                 }
                 raw = await withTimeout(ctx.tools.call(step.tool, plan, {
-                  id: runId, permission: callerPermission, origin: { plugin: "thinking-space", action: step.id },
+                  id: runId, ...(callerPermission ? { permission: callerPermission } : {}), origin: { plugin: "thinking-space", action: step.id },
                 } as any), stepTimeout, step.tool);
                 elapsedMs = Date.now() - t0;
               } catch (error) {
