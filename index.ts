@@ -4,7 +4,7 @@
  */
 import type { Context } from "whalelife";
 import { dirname, join, resolve } from "node:path";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createTaskTable } from "./tasks.ts";
 import { buildLive } from "./live.ts";
@@ -1344,12 +1344,18 @@ ctx.web.page("/plugins/thinking-space/tasks", tasks.handleList, { title: "统一
     } catch { /* 没有目录就空着 */ }
   }
   function findTraceFromDisk(id: string): RunResult | undefined {
+    const file = findTraceFile(id);
+    try {
+      if (file) return JSON.parse(readFileSync(file, "utf8")) as RunResult;
+    } catch { /* 坏文件跳过 */ }
+    return undefined;
+  }
+  function findTraceFile(id: string): string | undefined {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(id)) return undefined;
     try {
       for (const day of readdirSync(tracesDir)) {
         const file = join(tracesDir, day, id + ".json");
-        if (!existsSync(file)) continue;
-        return JSON.parse(readFileSync(file, "utf8")) as RunResult;
+        if (existsSync(file)) return file;
       }
     } catch { /* 没目录就当没有 */ }
     return undefined;
@@ -2755,11 +2761,12 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       const startRevision = Number(skill.revision ?? 0);
       const givenIds = pickParam(skill, rawGiven);
       const resumeFrom = args?.resumeFrom;
+      const sourceTrace = resumeFrom === undefined ? undefined : traces.get(resumeFrom) ?? findTraceFromDisk(resumeFrom);
       const steps: StepResult[] = [];
       const previous = new Map<string, unknown>();
       let completed = 0;
       if (resumeFrom !== undefined) {
-        const trace = traces.get(resumeFrom) ?? findTraceFromDisk(resumeFrom);
+        const trace = sourceTrace;
         if (!trace) return blockedW(skill.id, "找不到那次运行的记录：" + resumeFrom);
         if (trace.skill !== skill.id) return blockedW(skill.id, "那条记录是别的技能的");
         if (JSON.stringify(trace.given) !== JSON.stringify(givenIds))
@@ -2833,6 +2840,25 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       // 那正是 #59 里作者点出的那条。现在只沿用会话自己的档位，档位不够由宿主自己判。
       const callerPermission = sessionPermission(session) as PermissionName | undefined;
       const stepTimeout = (await readSettings()).stepTimeoutSeconds;
+      if (resumeFrom !== undefined && sourceTrace) {
+        // 预检期间可能已有另一个请求开始续跑。这里同步复查并标记，再执行新运行。
+        const cached = traces.get(resumeFrom);
+        if (cached && cached.live !== true) return blockedW(skill.id, "那条记录不是中断的运行");
+        const file = findTraceFile(resumeFrom);
+        const temporary = file && file + "." + runId + ".tmp";
+        try {
+          if (!file || !temporary) throw new Error("找不到源回执文件");
+          const source: RunResult = JSON.parse(readFileSync(file, "utf8"));
+          if (source.live !== true) return blockedW(skill.id, "那条记录不是中断的运行");
+          writeFileSync(temporary, JSON.stringify({ ...source, live: false, resumedBy: runId }), "utf8");
+          renameSync(temporary, file);
+        } catch (error) {
+          try { if (temporary) rmSync(temporary, { force: true }); }
+          catch { /* 清理失败不影响续跑。 */ }
+          ctx.logger.info(`思维空间：源回执 ${resumeFrom} 没能标记为已续跑`, error);
+        }
+        traces.set(resumeFrom, { ...(cached ?? sourceTrace), live: false });
+      }
       let lastStatus: RunStatus = "ok";
       // 无下游那一步「结果未知」之后还会继续跑独立步骤，会把 lastStatus 改成 ok。
       // 单独记一笔，收尾时抬回来。
@@ -3815,6 +3841,7 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       return send(405, { ok: false, error: "只支持 GET。" });
     const skills = (await readStore().catch(() => ({ skills: [] }))).skills;
     const items = [];
+    const resumed = new Set<string>();
     const cutoff = Date.now() - 120_000;
     const listDir = (dir: string) => {
       try { return readdirSync(dir, { withFileTypes: true }); }
@@ -3831,9 +3858,9 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
         try {
           const file = join(dir, entry.name);
           const { mtimeMs } = statSync(file);
-          if (mtimeMs >= cutoff) continue;
           const trace: RunResult = JSON.parse(readFileSync(file, "utf8"));
-          if (trace?.live !== true || !Array.isArray(trace.steps)) continue;
+          if (typeof trace?.resumedFrom === "string") resumed.add(trace.resumedFrom);
+          if (mtimeMs >= cutoff || trace?.live !== true || !Array.isArray(trace.steps)) continue;
           const done = new Set<string>();
           for (const step of trace.steps) {
             if (step.status !== "ok") continue;
@@ -3850,7 +3877,7 @@ function hintsFor(items: { id: string; name: string }[], stats: Record<string, S
       }
     }
     items.sort((a, b) => b.at.localeCompare(a.at));
-    return send(200, { ok: true, items });
+    return send(200, { ok: true, items: items.filter(item => !resumed.has(item.runId)) });
   }, { title: "中断的运行", navigation: false });
   ctx.web.api("/plugins/thinking-space/wish", async (req: any, res: any) => {
     const send = (status: number, data: unknown) => {
