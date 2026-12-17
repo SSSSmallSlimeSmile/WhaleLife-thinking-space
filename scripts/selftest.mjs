@@ -14,9 +14,10 @@ import { fileURLToPath } from 'node:url';
 
 // 防套娃：selftest 只该在最外层跑。若某个测试又把它拉起来（列表漏了过滤就会这样），
 // 直接退出，不再 spawn 下一层。2026-12-18 凌晨就这样套了 200 层 node。
+// 被嵌套说明列表过滤坏了（或某个测试又起了自检）——按失败处理，不能算「通过」。
 if (process.env.TS_SELFTEST_CHILD === '1') {
-  console.log('已经在自检里，跳过（防递归）');
-  process.exit(0);
+  console.error('自检被嵌套调用：测试列表里混进了 selftest.mjs，或某个测试又起了自检。这不算通过。');
+  process.exit(1);
 }
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -95,9 +96,11 @@ for (const f of files) {
   const base = f.split('/').pop();
   if (SKIP[base]) { console.log('  - 跳过 ' + f + '（' + SKIP[base] + '）'); continue; }
   ran++;
-  const r = spawnSync(process.execPath, [join(root, f)], { encoding: 'utf8', cwd: root, env: { ...process.env, TS_SELFTEST_CHILD: '1' }, windowsHide: true });
+  const r = spawnSync(process.execPath, [join(root, f)], { encoding: 'utf8', cwd: root, env: { ...process.env, TS_SELFTEST_CHILD: '1' }, windowsHide: true, timeout: 120000 });
+  const timedOut = !!r.error && r.error.code === 'ETIMEDOUT';
   const tail = ((r.stdout || '') + (r.stderr || '')).trim().split('\n').filter(Boolean).slice(-3).join(' | ');
-  if (r.status === 0) { passed++; console.log('  ✓ ' + f); }
+  if (timedOut) { console.log('  ✗ ' + f + '  →  超时（120 秒没结束）'); fail.push(f + ' 超时（120 秒没结束）'); }
+  else if (r.status === 0) { passed++; console.log('  ✓ ' + f); }
   else { console.log('  ✗ ' + f + '  →  ' + tail); fail.push(f + ' 失败：' + tail); }
 }
 console.log('  ' + passed + '/' + ran + ' 通过');
