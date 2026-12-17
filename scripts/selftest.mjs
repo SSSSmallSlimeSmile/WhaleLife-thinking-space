@@ -12,6 +12,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// 防套娃：selftest 只该在最外层跑。若某个测试又把它拉起来（列表漏了过滤就会这样），
+// 直接退出，不再 spawn 下一层。2026-12-18 凌晨就这样套了 200 层 node。
+if (process.env.TS_SELFTEST_CHILD === '1') {
+  console.log('已经在自检里，跳过（防递归）');
+  process.exit(0);
+}
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const fail = [];
 
@@ -60,7 +67,7 @@ try {
     const dst = join(mirror, rel);
     mkdirSync(dirname(dst), { recursive: true });
     cpSync(f, dst);
-    const r = spawnSync(process.execPath, ['--check', dst], { encoding: 'utf8' });
+    const r = spawnSync(process.execPath, ['--check', dst], { encoding: 'utf8', windowsHide: true });
     if (r.status === 0) { checked++; continue; }
     const err = (r.stderr || r.stdout || '').trim().split('\n').slice(0, 3).join(' | ').replaceAll(mirror, '.');
     fail.push('node --check ' + rel + ' 失败：' + err);
@@ -88,7 +95,7 @@ for (const f of files) {
   const base = f.split('/').pop();
   if (SKIP[base]) { console.log('  - 跳过 ' + f + '（' + SKIP[base] + '）'); continue; }
   ran++;
-  const r = spawnSync(process.execPath, [join(root, f)], { encoding: 'utf8', cwd: root, env: { ...process.env } });
+  const r = spawnSync(process.execPath, [join(root, f)], { encoding: 'utf8', cwd: root, env: { ...process.env, TS_SELFTEST_CHILD: '1' }, windowsHide: true });
   const tail = ((r.stdout || '') + (r.stderr || '')).trim().split('\n').filter(Boolean).slice(-3).join(' | ');
   if (r.status === 0) { passed++; console.log('  ✓ ' + f); }
   else { console.log('  ✗ ' + f + '  →  ' + tail); fail.push(f + ' 失败：' + tail); }

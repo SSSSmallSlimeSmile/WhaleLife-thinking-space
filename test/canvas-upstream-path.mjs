@@ -28,8 +28,8 @@ async function checkForwarding(host, legacy) {
   const upstreamArgs = legacy ? ["--upstream", String(upstreamPort)] : ["--upstream-url", origin + "/review-prefix"];
   const child = spawn(process.execPath, [
     script, "--port", String(port), ...upstreamArgs,
-    "--upstream-path", "/review-prefix", "--owner", "probe", "--parent-pid", "0",
-  ], { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, WORKBENCH_WATCH_PARENT: "0" } });
+    "--upstream-path", "/review-prefix", "--owner", "probe", "--parent-pid", String(process.pid),
+  ], { stdio: ["ignore", "pipe", "inherit"], windowsHide: true, env: { ...process.env, WORKBENCH_WATCH_PARENT: "0" } });
   const closed = once(child, "close");
   try {
     const startup = await Promise.race([once(child.stdout, "data"), closed]);
