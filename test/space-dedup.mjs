@@ -8,9 +8,9 @@
 //   [safe, full] 顺序若退回后值覆盖 → safe → 放行（本测试咬住）
 //   [full, safe] 顺序若退回后值覆盖 → full → 拦下（本测试看不出差别）
 // 所以两个顺序缺一不可。
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const ENTRY = process.env.SPACE_ENTRY || "K:/Github/thinking-space-test/index.ts";
+const ENTRY = process.env.SPACE_ENTRY || fileURLToPath(new URL("../index.ts", import.meta.url));
 const entry = pathToFileURL(ENTRY).href;
 const mod = await import(entry);
 
@@ -41,6 +41,7 @@ function makeCtx({ catalog, skill = SKILL } = {}) {
     provide: () => {},
     tools: {
       register: (tool) => { registered.set(tool.name, tool); return () => registered.delete(tool.name); },
+      registerTransient: (tool) => { registered.set(tool.name, tool); return () => registered.delete(tool.name); },
       catalog: async () => catalog,
       list: async () => [],
       call: async (name, args) => { calls.push({ name, args }); return { ok: true, result: { done: true } }; },

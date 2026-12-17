@@ -1,0 +1,92 @@
+# Copyright (c) 2026 SSSSmallSlimeSmile
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# thinking-space（思维空间）的 CI：三平台类型检查 + 自检（结构 / 语法 / 测试）。
+# 插件不自带宿主，类型检查要拉一份宿主（whalelife）当上下文。
+# 推 main / 开 PR / 手动都能触发。只改文档不触发。
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE*"
+  pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE*"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  WHALELIFE_REPO: iinukami/whalelife
+  WHALELIFE_REF: v0.1.26
+
+jobs:
+  typecheck:
+    name: 类型检查（${{ matrix.name }}）
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            os: ubuntu-latest
+          - name: Linux arm64
+            os: ubuntu-24.04-arm
+          - name: Windows x64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - name: 检出插件
+        uses: actions/checkout@v4
+        with:
+          path: plugin
+
+      - name: 检出宿主源码（${{ env.WHALELIFE_REF }}）
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.WHALELIFE_REPO }}
+          ref: ${{ env.WHALELIFE_REF }}
+          path: host
+
+      - name: 准备 Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: host/package-lock.json
+
+      - name: 安装宿主依赖
+        working-directory: host
+        run: npm ci --no-audit --no-fund
+
+      - name: 把插件放进宿主并生成检查配置
+        run: node plugin/scripts/ci-place.mjs host
+
+      - name: tsc --noEmit
+        working-directory: host
+        run: node node_modules/typescript/bin/tsc -p tsconfig.thinking-space-check.json --noEmit
+
+  selftest:
+    name: 自检（结构 / 语法 / 测试）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出插件
+        uses: actions/checkout@v4
+
+      - name: 准备 Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: node scripts/selftest.mjs
+        run: node scripts/selftest.mjs

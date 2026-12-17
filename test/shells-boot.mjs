@@ -1,6 +1,6 @@
 // Run with Node 24+. Add --mutate to verify that each regression fails its target assertion.
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -12,7 +12,8 @@ const repo = existsSync(join(adjacentRoot, "sub", "shells", "index.ts"))
   : "K:/Github/thinking-space-test";
 const parentFile = "index.ts";
 const shellFile = join("sub", "shells", "index.ts");
-const entryFiles = [parentFile, shellFile];
+// 父入口还会 import 同目录下的 tasks.ts / live.ts，一起拷进临时目录。
+const entryFiles = [parentFile, shellFile, "tasks.ts", "live.ts"];
 
 const skillId = "skill_one";
 const stepTool = "boot_probe";
@@ -49,6 +50,9 @@ function makeCtx({ files = {}, skills = [], catalog = [] } = {}) {
       register(tool) {
         tools.set(tool.name, tool);
         return () => tools.delete(tool.name);
+      },
+      registerTransient(tool) {
+        return this.register(tool);
       },
       catalog: async () => catalog,
       async call(name) {
@@ -209,12 +213,8 @@ async function runCopy(mutation) {
     const shells = await import(pathToFileURL(join(dir, shellFile)).href);
     return await runSuite(parent, shells);
   } finally {
-    for (const path of entryFiles.map(file => join(dir, file))) {
-      if (existsSync(path)) unlinkSync(path);
-    }
-    for (const path of [shellDir, sub, dir]) {
-      if (existsSync(path)) rmdirSync(path);
-    }
+    // 父入口 apply 时会往临时目录写 data/（trace 等），整棵删，别逐文件收。
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
