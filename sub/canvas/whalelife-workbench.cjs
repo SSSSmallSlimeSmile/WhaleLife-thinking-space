@@ -2,6 +2,7 @@ const http = require('node:http');
 const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
+const net = require('node:net');
 
 function argOf(name) {
   const i = process.argv.indexOf(name);
@@ -9,7 +10,20 @@ function argOf(name) {
 }
 const parentPid = Number(argOf('--parent-pid') || 0);
 const rawPort = String(argOf('--port') || process.env.WORKBENCH_PORT || '').trim();
-const host = '127.0.0.1';
+// 监听地址：默认只绑本机回环；NAS/Docker 要跨机器访问时用 --host 0.0.0.0（或 WORKBENCH_HOST）。
+const rawHost = String(argOf('--host') || process.env.WORKBENCH_HOST || '127.0.0.1').trim();
+if (rawHost !== 'localhost' && !net.isIP(rawHost)) {
+  console.error('--host 必须是 IP 地址（如 127.0.0.1 / 0.0.0.0）或 localhost，收到：' + rawHost);
+  process.exit(2);
+}
+const host = rawHost;
+// 绑在回环上时只认回环的 Host（保持原来的防 DNS rebinding 语义）；
+// 绑到非回环地址时，额外放行 IP 字面量 Host 和 --allow-host 里点名的主机名。
+const loopbackOnly = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+const allowHosts = new Set(
+  String(argOf('--allow-host') || process.env.WORKBENCH_ALLOW_HOSTS || '')
+    .split(',').map((h) => h.trim().toLowerCase()).filter(Boolean)
+);
 const rawUpstreamUrl = argOf('--upstream-url');
 const rawUpstream = String(argOf('--upstream') || process.env.WORKBENCH_WHALE_PORT || '').trim();
 if (!rawPort || (!rawUpstreamUrl && !rawUpstream)) {
@@ -20,7 +34,8 @@ const port = Number(rawPort);
 const target = rawUpstreamUrl ? new URL(rawUpstreamUrl) : null;
 if (target && !['http:', 'https:'].includes(target.protocol)) throw new Error('--upstream-url 必须是 HTTP 或 HTTPS 地址。');
 const upstream = target ? Number(target.port || (target.protocol === 'https:' ? 443 : 80)) : Number(rawUpstream);
-const upstreamHost = target ? target.hostname.replace(/^\[|\]$/g, '') : host;
+// 只给 --upstream（端口）不给 URL 时，上游永远按本机回环算，不跟着 --host 跑到 0.0.0.0 上。
+const upstreamHost = target ? target.hostname.replace(/^\[|\]$/g, '') : '127.0.0.1';
 const upstreamHttp = target?.protocol === 'https:' ? https : http;
 if (![port, upstream].every(value => Number.isInteger(value) && value > 0 && value <= 65535) || port === upstream) {
   throw new Error('请选择两个不同的有效端口。');
@@ -35,17 +50,37 @@ const upPath = (u) => {
   if (!upstreamPath || tail === upstreamPath || tail.startsWith(upstreamPath + '/')) return tail;
   return upstreamPath + tail;
 };
-const origin = `http://${host}:${port}`;
-const targetOrigin = target?.origin ?? `http://${host}:${upstream}`;
-const targetAuthority = target?.host ?? `${host}:${upstream}`;
+const bracket = (h) => (h.includes(':') ? `[${h}]` : h);
+const wildcard = host === '0.0.0.0' || host === '::';
+const shownHost = wildcard ? '127.0.0.1' : host;
+const origin = `http://${bracket(shownHost)}:${port}`;
+const targetOrigin = target?.origin ?? `http://127.0.0.1:${upstream}`;
+const targetAuthority = target?.host ?? `127.0.0.1:${upstream}`;
 const identityRoute = 'GET /api/workbench/identity';
 const allowedRoutes = new Set(['POST /api/login', 'GET /api/status', 'GET /api/session/current', 'POST /plugins/workbench-readonly/search-read', identityRoute, 'GET /api/session', 'GET /api/official-plugins', 'POST /api/official-plugins/apply', 'GET /api/community-plugins', 'POST /api/community-plugins/apply', 'GET /plugins/thinking-space/flows', 'POST /plugins/thinking-space/flows', 'GET /plugins/thinking-space/skill', 'GET /plugins/thinking-space/tools', 'GET /plugins/thinking-space/skills', 'POST /plugins/thinking-space/publish', 'POST /plugins/thinking-space/step-get', 'POST /plugins/thinking-space/wish', 'POST /plugins/thinking-space/step-params', 'POST /plugins/thinking-space/skill-rerun', 'POST /plugins/thinking-space/resume', 'GET /plugins/thinking-space/comfy-bridge/flows', 'GET /plugins/thinking-space/tasks', 'GET /plugins/thinking-space/chat-link', 'POST /plugins/thinking-space/chat-link']);
-function localHost(req) {
-  return req.headers.host === `${host}:${port}`;
+function parseHostHeader(req) {
+  const raw = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+  if (!raw) return null;
+  try {
+    const u = new URL('http://' + raw);
+    return { name: u.hostname.replace(/^\[|\]$/g, '').toLowerCase(), port: Number(u.port || 80) };
+  } catch { return null; }
+}
+function hostAllowed(req) {
+  const h = parseHostHeader(req);
+  if (!h || h.port !== port) return false;
+  if (h.name === '127.0.0.1' || h.name === 'localhost' || h.name === '::1') return true;
+  if (loopbackOnly) return false;
+  if (net.isIP(h.name)) return true;
+  return allowHosts.has(h.name);
+}
+/** 同源判定按请求自己的 Host 来算：局域网里用 http://<NAS-IP>:端口 打开时，Origin 也是这个。 */
+function requestOrigin(req) {
+  return `http://${req.headers.host}`;
 }
 function allowed(req) {
-  return localHost(req) &&
-    (!req.headers.origin || req.headers.origin === origin) &&
+  return hostAllowed(req) &&
+    (!req.headers.origin || req.headers.origin === requestOrigin(req)) &&
     (!req.headers['sec-fetch-site'] || ['same-origin', 'none'].includes(req.headers['sec-fetch-site']));
 }
 function headers(req) {
@@ -68,7 +103,7 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' && ['/','/index.html'].includes(req.url.split('?')[0])) {
     // A link from another app may mark a top-level navigation as cross-site.
     const normalNavigation=req.headers['sec-fetch-mode']==='navigate'&&req.headers['sec-fetch-dest']==='document';
-    if (!localHost(req)||(!normalNavigation&&!allowed(req))) { res.writeHead(403).end(); return; }
+    if (!hostAllowed(req)||(!normalNavigation&&!allowed(req))) { res.writeHead(403).end(); return; }
     res.writeHead(200, {'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY'});
     const file = fs.createReadStream(resolveHtml());
     file.on('error', () => res.destroy());
@@ -124,7 +159,7 @@ const server = http.createServer((req, res) => {
   req.pipe(request);
 });
 server.on('upgrade', (req, socket, head) => {
-  if (!allowed(req) || req.headers.origin !== origin || req.url !== '/ws/chat' || req.headers.upgrade?.toLowerCase() !== 'websocket') {
+  if (!hostAllowed(req) || req.headers.origin !== requestOrigin(req) || req.url !== '/ws/chat' || req.headers.upgrade?.toLowerCase() !== 'websocket') {
     socket.destroy();
     return;
   }
@@ -181,7 +216,7 @@ if (process.env.WORKBENCH_WATCH_PARENT !== '0') {
   };
   setInterval(probe, intervalMs);
 }
-server.listen(port, host, () => console.log('许愿一个功能 · '+origin));
+server.listen(port, host, () => console.log('许愿一个功能 · '+origin+(host !== shownHost ? '（监听 '+host+'）' : '')));
 // 父进程没了就别留着占端口：宿主被硬杀时插件进程来不及收尾，这条是最后的兜底。
 // 只认启动时给的 --parent-pid；手动跑脚本不带这个参数就没有看护。
 if (Number.isInteger(parentPid) && parentPid > 0) {
