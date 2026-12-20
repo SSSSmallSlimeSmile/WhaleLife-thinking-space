@@ -25,9 +25,19 @@ whalelife-workbench.cjs    本地服务，端口由参数给定（没有默认�
 
 停止：同一页点「停止」。宿主端口连不上两次，画布会自己退。
 
-端口、宿主地址、脚本路径都在这页的设置里。**端口和宿主地址都得你自己填**：打开页面时会自动填当前 origin
+端口、宿主地址、监听地址、外部访问地址、脚本路径都在这页的设置里。**端口和宿主地址都得你自己填**：打开页面时会自动填当前 origin
 （`location.origin`），对就点保存。没设地址、或者设了但连不上，都不启动——宁可不起，也别连到别的实例上去。
 画布不猜默认端口，也不读宿主的配置文件。**端口没有默认值**：没填就不启动，会直接告诉你去设置页填一个。
+
+**在 NAS / Docker / 别的机器上打开**：默认只监听 `127.0.0.1`，只有本机能访问。把「画布监听地址」改成 `0.0.0.0`
+（容器要把端口映射出去），「画布外部访问地址」填浏览器实际访问的地址（如 `http://192.168.1.10:9281`）。
+「前往画布」按钮跳到这个地址；绑非回环地址时 Host 校验放行 IP 字面量，以及点名主机名（外部访问地址里的那个主机名），
+跨站 Origin 仍会拒绝。**只绑 `127.0.0.1` 时外部 Host 一律拒绝。** 改监听地址或外部访问地址后要重启画布才生效。
+
+**启停跨平台**：Windows 走 PowerShell（`Get-NetTCPConnection` / `taskkill`）；Linux 直接读 `/proc/net/tcp` 和
+`/proc/<pid>/fd` 找监听进程、命令行核对归属，停止用 `SIGTERM`（等不到退出再 `SIGKILL`），不依赖 `ss`/`lsof`，
+精简容器里也能用；macOS 等走 `lsof`/`ps`（没有 `lsof` 时只能判断端口通不通，拿不到 PID，停止会说读不到 PID、不动它）。
+子进程输出写到 `<tmpdir>/whalelife-canvas-<插件pid>-<端口>.log`，启动失败时错误信息会带回日志尾。
 
 ## 只停自己启动的
 
@@ -71,6 +81,9 @@ node whalelife-workbench.cjs --port 9281 --upstream 9272
 
 两个端口也可以走环境变量：`WORKBENCH_PORT` / `WORKBENCH_WHALE_PORT`。命令行参数优先，其次是环境变量，两者都没有就报错退出——不留默认值，免得悄悄连到或占用别人的端口。两个端口不能相同。
 
+- `--host <IP>`：监听地址，默认 `127.0.0.1`（也可用环境变量 `WORKBENCH_HOST`）。填 `0.0.0.0` 才允许局域网访问；填 `::` 监听 IPv6。
+- `--allow-host <主机名[,主机名]>`：绑非回环地址时额外放行的主机名（默认只放行 IP 字面量 Host）；也可用 `WORKBENCH_ALLOW_HOSTS`。
+
 设置环境变量 `WORKBENCH_WATCH_PARENT=0` 可以关掉"宿主退出就自己退"的看门狗；`WORKBENCH_WATCH_GRACE_MS` 改启动缓冲，默认 15000 毫秒。
 
 ## URL 参数
@@ -87,7 +100,7 @@ node whalelife-workbench.cjs --port 9281 --upstream 9272
 
 - WhaleLife 宿主在跑
 - 需要宿主的同源代理能到 `/plugins/thinking-space/*` 和 `/market/*`
-- 启停走 `taskkill` / PowerShell，**只在 Windows 验过**；Linux 和 macOS 上按钮会失败，需要手动 `node whalelife-workbench.cjs`
+- 启停跨平台：Windows 走 PowerShell / `taskkill`；Linux 读 `/proc`（不依赖外部命令）；macOS 走 `lsof` / `ps`（无 `lsof` 时退化为只探端口，拿不到 PID）
 
 ## 状态
 
